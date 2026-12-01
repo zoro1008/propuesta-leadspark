@@ -1,0 +1,209 @@
+# ─────────────────────────────────────────────────────────────────────────────
+#  LeadSpark Hub — Despliegue Continuo a STAGING
+#
+#  Disparador: push a `develop` (automático, sin aprobación manual).
+#  Staging es el entorno donde Gerencia Comercial y Marketing validan el
+#  incremento del sprint antes de que llegue a producción, y donde se ejecutan
+#  los escaneos dinámicos de seguridad (DAST) que no pueden correrse contra
+#  producción.
+#
+#  Características del entorno:
+#    · Base de datos independiente con datos ANONIMIZADOS de producción
+#    · Clave de IA separada con tope de gasto de USD 5/mes
+#    · Resend en modo sandbox: no se envía correo real a terceros
+#    · Protegido con autenticación básica HTTP y X-Robots-Tag: noindex
+# ─────────────────────────────────────────────────────────────────────────────
+name: CD · Staging
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch: # permite redesplegar manualmente sin un commit nuevo
+
+concurrency:
+  group: staging-deploy
+  cancel-in-progress: false # nunca cancelar un despliegue a mitad de camino
+
+permissions:
+  contents: read
+  deployments: write
+
+env:
+  NODE_VERSION: '22'
+  PNPM_VERSION: '9'
+  URL_STAGING: https://staging.leadspark.pe
+
+jobs:
+  desplegar:
+    name: Desplegar a Staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment:
+      name: staging
+      url: https://staging.leadspark.pe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      # ── Migraciones de base de datos ─────────────────────────────────────
+      # Se ejecutan ANTES del despliegue del código. Las migraciones son
+      # obligatoriamente compatibles hacia atrás (patrón expand/contract):
+      # primero se añade lo nuevo, el código convive con ambos esquemas, y
+      # solo en un release posterior se elimina lo viejo. Esto es lo que
+      # permite revertir el código sin tener que revertir la base de datos.
+      - name: Aplicar migraciones de base de datos
+        run: pnpm db:migrate
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+
+      # Verifica que las políticas RLS siguen activas tras la migración.
+      # Una migración puede recrear una tabla y dejarla sin RLS: eso sería
+      # una regresión silenciosa de la vulnerabilidad V1.
+      - name: 🔒 Verificar que RLS sigue activo en todas las tablas
+        run: pnpm db:verify-rls
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+
+      # ── Despliegue ───────────────────────────────────────────────────────
+      - name: Instalar Vercel CLI
+        run: pnpm add -g vercel@latest
+
+      - name: Descargar configuración de entorno de Vercel
+        run: vercel pull --yes --environment=preview --token=${{ secrets.VERCEL_TOKEN }}
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+      - name: Compilar artefacto de despliegue
+        run: vercel build --token=${{ secrets.VERCEL_TOKEN }}
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+      - name: Desplegar y fijar alias de staging
+        id: deploy
+        run: |
+          URL=$(vercel deploy --prebuilt --token=${{ secrets.VERCEL_TOKEN }})
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          vercel alias set "$URL" staging.leadspark.pe --token=${{ secrets.VERCEL_TOKEN }}
+          echo "✅ Desplegado en $URL → ${{ env.URL_STAGING }}"
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+      # ── Verificación post-despliegue ─────────────────────────────────────
+      - name: Smoke tests contra la URL desplegada
+        run: pnpm test:smoke
+        env:
+          BASE_URL: ${{ env.URL_STAGING }}
+          SMOKE_AUTH: ${{ secrets.STAGING_BASIC_AUTH }}
+
+      # Verifica que las cabeceras de seguridad llegan correctamente al
+      # cliente. Una CSP mal configurada en producción es una regresión de
+      # la vulnerabilidad V3 que ninguna prueba unitaria detecta.
+      - name: Verificar cabeceras de seguridad HTTP
+        run: |
+          CABECERAS=$(curl -sI "${{ env.URL_STAGING }}")
+          for H in "strict-transport-security" "content-security-policy" \
+                   "x-content-type-options" "x-frame-options" "referrer-policy"; do
+            if ! echo "$CABECERAS" | grep -iq "$H"; then
+              echo "::error::Falta la cabecera de seguridad: $H"
+              exit 1
+            fi
+          done
+          echo "✅ Todas las cabeceras de seguridad presentes."
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  Análisis dinámico de seguridad (DAST)
+  #  Se ejecuta contra la aplicación ya desplegada y en funcionamiento.
+  #  Complementa a CodeQL (que analiza el código fuente) probando la
+  #  aplicación viva: cabeceras, cookies, CORS, endpoints expuestos.
+  # ───────────────────────────────────────────────────────────────────────────
+  dast:
+    name: DAST · OWASP ZAP baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [desplegar]
+    permissions:
+      contents: read
+      issues: write # ZAP abre issues con los hallazgos
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: OWASP ZAP Baseline Scan
+        uses: zaproxy/action-baseline@v0.12.0
+        with:
+          target: ${{ env.URL_STAGING }}
+          rules_file_name: .zap/reglas.tsv # falsos positivos documentados
+          cmd_options: '-a -j'
+          allow_issue_writing: true
+          fail_action: false # baseline informa; el full scan semanal bloquea
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reporte-zap-baseline
+          path: report_html.html
+          retention-days: 30
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  Rendimiento y accesibilidad
+  #  El panel debe cargar en < 2 s (p95) con 5,000 leads — criterio de
+  #  aceptación del Sprint 4. Lighthouse lo verifica en cada despliegue.
+  # ───────────────────────────────────────────────────────────────────────────
+  rendimiento:
+    name: Lighthouse CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [desplegar]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lighthouse CI
+        uses: treosh/lighthouse-ci-action@v12
+        with:
+          urls: |
+            ${{ env.URL_STAGING }}/login
+            ${{ env.URL_STAGING }}/pipeline
+            ${{ env.URL_STAGING }}/tablero
+          uploadArtifacts: true
+          temporaryPublicStorage: true
+          # Umbrales definidos en lighthouserc.json:
+          #   rendimiento ≥ 85 · accesibilidad ≥ 95 · buenas prácticas ≥ 90
+          configPath: ./lighthouserc.json
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  Notificación al equipo
+  # ───────────────────────────────────────────────────────────────────────────
+  notificar:
+    name: Notificar a Slack
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [desplegar, dast, rendimiento]
+    steps:
+      - name: Enviar resumen a #leadspark-deploys
+        uses: slackapi/slack-github-action@v2
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_DEPLOYS }}
+          webhook-type: incoming-webhook
+          payload: |
+            text: |
+              *Staging* — ${{ needs.desplegar.result == 'success' && '✅ Desplegado' || '❌ Falló' }}
+              Rama: `develop` · Commit: `${{ github.sha }}`
+              Autor: ${{ github.actor }}
+              URL: ${{ env.URL_STAGING }}
+              DAST: ${{ needs.dast.result }} · Lighthouse: ${{ needs.rendimiento.result }}
+
+              _Listo para validación de Gerencia Comercial._

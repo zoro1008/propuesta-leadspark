@@ -1,0 +1,401 @@
+# ─────────────────────────────────────────────────────────────────────────────
+#  LeadSpark Hub — Integración Continua
+#
+#  Se ejecuta en cada Pull Request hacia `develop` o `main`, y en cada push a
+#  esas ramas. Ninguna de estas verificaciones es opcional: todas están
+#  configuradas como "required status checks" en las reglas de protección de
+#  rama, de modo que un PR con cualquier fallo NO puede fusionarse.
+#
+#  Objetivo de duración total: < 7 minutos con caché activa. Por encima de
+#  diez minutos los equipos empiezan a eludir el proceso, así que las etapas
+#  independientes corren en paralelo.
+# ─────────────────────────────────────────────────────────────────────────────
+name: CI
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+
+# Cancela ejecuciones anteriores del mismo PR cuando se empuja un nuevo commit.
+# Evita gastar minutos de Actions validando código que ya quedó obsoleto.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Principio de mínimo privilegio: por defecto, solo lectura del repositorio.
+# Cada job que necesite más permisos los declara explícitamente.
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22'
+  PNPM_VERSION: '9'
+
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  #  JOB 1 — Calidad de código estática
+  #  Lint, formato y verificación de tipos. Es el job más rápido y el que más
+  #  fallos atrapa, por eso va primero y sin dependencias.
+  # ───────────────────────────────────────────────────────────────────────────
+  calidad:
+    name: Lint · Formato · Tipos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Configurar Node.js con caché de dependencias
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      # --frozen-lockfile falla si pnpm-lock.yaml no coincide con package.json.
+      # Esto garantiza que CI instala EXACTAMENTE las mismas versiones que el
+      # desarrollador, e impide que un lockfile desactualizado pase inadvertido.
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: ESLint
+        run: pnpm lint --max-warnings=0 # cero advertencias toleradas
+
+      - name: Prettier (verificación de formato)
+        run: pnpm format:check
+
+      # tsc --noEmit en modo estricto. Atrapa una familia completa de defectos
+      # en tiempo de compilación en lugar de en producción.
+      - name: Verificación de tipos
+        run: pnpm typecheck
+
+      # Regla de seguridad V6: ninguna variable con prefijo NEXT_PUBLIC_ puede
+      # contener KEY, SECRET, TOKEN o PASSWORD. Next.js incrusta esas variables
+      # en el bundle del navegador, dejándolas públicamente legibles.
+      - name: Verificar que no hay secretos con prefijo NEXT_PUBLIC_
+        run: |
+          if grep -rEn 'NEXT_PUBLIC_[A-Z_]*(KEY|SECRET|TOKEN|PASSWORD)' \
+               --include='*.ts' --include='*.tsx' --include='*.env*' . ; then
+            echo "::error::Se detectó un posible secreto expuesto con prefijo NEXT_PUBLIC_ (vulnerabilidad V6)."
+            exit 1
+          fi
+          echo "✅ Sin secretos expuestos en variables públicas."
+
+      # Regla de seguridad V6: service_role omite todas las políticas RLS.
+      # Solo puede usarse en trabajos de sistema (jobs de Inngest), jamás en
+      # código que atienda una petición de usuario.
+      - name: Verificar uso restringido de la clave service_role
+        run: |
+          if grep -rn 'SUPABASE_SERVICE_ROLE' --include='*.ts' --include='*.tsx' \
+               src/app src/components 2>/dev/null ; then
+            echo "::error::service_role usado fuera de src/jobs — omite RLS (vulnerabilidad V1/V6)."
+            exit 1
+          fi
+          echo "✅ service_role confinado a trabajos de sistema."
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  JOB 2 — Pruebas unitarias y de integración
+  #  Levanta un PostgreSQL real como servicio para probar las políticas RLS
+  #  de verdad. Probar RLS con mocks no prueba nada.
+  # ───────────────────────────────────────────────────────────────────────────
+  pruebas:
+    name: Pruebas unitarias e integración
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: leadspark_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://test:test@localhost:5432/leadspark_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Aplicar migraciones al esquema de prueba
+        run: pnpm db:migrate
+
+      # Cobertura mínima: 80 % global, 90 % en la capa de dominio.
+      # El umbral está configurado en vitest.config.ts y hace fallar el job.
+      - name: Pruebas unitarias con cobertura
+        run: pnpm test:unit --coverage
+
+      - name: Pruebas de integración
+        run: pnpm test:integration
+
+      # ── Prueba crítica de seguridad (vulnerabilidad V1) ──────────────────
+      # Con el JWT de la organización A, intenta leer un registro de la
+      # organización B. Si devuelve algo distinto de un conjunto vacío, el
+      # aislamiento multi-tenant está roto y el build DEBE fallar.
+      # Esta prueba es la razón principal por la que este job levanta un
+      # PostgreSQL real en lugar de usar mocks.
+      - name: 🔒 Prueba de aislamiento multi-tenant (RLS)
+        run: pnpm test:rls-isolation
+
+      - name: Publicar reporte de cobertura
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cobertura
+          path: coverage/
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  JOB 3 — Compilación
+  #  Verifica que la aplicación compila con las variables de entorno de
+  #  construcción. Un fallo aquí es un despliegue roto.
+  # ───────────────────────────────────────────────────────────────────────────
+  build:
+    name: Compilación
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [calidad]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      # Caché del build incremental de Next.js: reduce el tiempo de
+      # compilación de ~70 s a ~25 s en ejecuciones sucesivas.
+      - name: Restaurar caché de build de Next.js
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.next/cache
+          key: nextjs-${{ runner.os }}-${{ hashFiles('**/pnpm-lock.yaml') }}-${{ hashFiles('**/*.ts', '**/*.tsx') }}
+          restore-keys: |
+            nextjs-${{ runner.os }}-${{ hashFiles('**/pnpm-lock.yaml') }}-
+
+      - name: Compilar aplicación
+        run: pnpm build
+        env:
+          # Valores de marcador: el build no requiere credenciales reales.
+          NEXT_PUBLIC_SUPABASE_URL: https://placeholder.supabase.co
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: placeholder-anon-key
+          SKIP_ENV_VALIDATION: 'true'
+
+      - name: Guardar artefacto de build
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-output
+          path: .next/
+          retention-days: 3
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  JOB 4 — Auditoría de dependencias
+  #  Corre en paralelo con todo lo demás: no depende de compilar ni de probar.
+  # ───────────────────────────────────────────────────────────────────────────
+  auditoria-dependencias:
+    name: Auditoría de dependencias
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      # Bloquea ante cualquier vulnerabilidad de severidad alta o crítica.
+      # Las excepciones se documentan en .auditignore con justificación y
+      # fecha de revisión — nunca se bajan los umbrales globalmente.
+      - name: Auditoría de vulnerabilidades (npm audit)
+        run: pnpm audit --audit-level=high
+
+      - name: Revisión de licencias
+        run: |
+          pnpm licenses list --prod --json > licencias.json
+          # Bloquea licencias copyleft fuertes incompatibles con software propietario.
+          if grep -Eq '"(GPL-3.0|AGPL-3.0|SSPL-1.0)"' licencias.json ; then
+            echo "::error::Dependencia con licencia incompatible detectada."
+            exit 1
+          fi
+          echo "✅ Todas las licencias son compatibles."
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reporte-licencias
+          path: licencias.json
+          retention-days: 30
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  JOB 5 — Análisis estático de seguridad (SAST)
+  #  CodeQL con el conjunto de consultas security-extended. Detecta inyección
+  #  SQL (V2), XSS (V3) y otros patrones del OWASP Top 10 en el código fuente.
+  # ───────────────────────────────────────────────────────────────────────────
+  sast:
+    name: SAST · CodeQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # necesario para subir los hallazgos a GitHub Security
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inicializar CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+          queries: security-extended,security-and-quality
+
+      - name: Analizar
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: '/language:javascript-typescript'
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  JOB 6 — Escaneo de secretos
+  #  Segunda línea de defensa tras el hook de pre-commit y el Secret Scanning
+  #  nativo de GitHub (vulnerabilidad V6).
+  # ───────────────────────────────────────────────────────────────────────────
+  escaneo-secretos:
+    name: Escaneo de secretos · gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # historial completo: un secreto pudo entrar hace commits
+
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: 'true'
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  JOB 7 — Pruebas end-to-end
+  #  Flujos críticos sobre un navegador real. Depende del build.
+  # ───────────────────────────────────────────────────────────────────────────
+  e2e:
+    name: Pruebas E2E · Playwright
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [build]
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: leadspark_e2e
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 10s
+          --health-timeout 5s --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://test:test@localhost:5432/leadspark_e2e
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Instalar navegadores de Playwright
+        run: pnpm exec playwright install --with-deps chromium webkit
+
+      - name: Preparar base de datos y datos semilla
+        run: pnpm db:migrate && pnpm db:seed:e2e
+
+      # Los flujos cubiertos incluyen las pruebas de seguridad del lado del
+      # cliente: inyección de 10 cargas XSS conocidas (V3) y 8 cargas de
+      # inyección SQL (V2), verificando que se traten como texto.
+      - name: Ejecutar pruebas E2E
+        run: pnpm test:e2e
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  JOB 8 — Puerta de calidad consolidada
+  #  Job único que agrupa el resultado de todos los anteriores. Es el que se
+  #  configura como "required status check" en la protección de rama: así, al
+  #  añadir un job nuevo no hay que tocar la configuración del repositorio.
+  # ───────────────────────────────────────────────────────────────────────────
+  puerta-calidad:
+    name: ✅ Puerta de calidad
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      [
+        calidad,
+        pruebas,
+        build,
+        auditoria-dependencias,
+        sast,
+        escaneo-secretos,
+        e2e,
+      ]
+    steps:
+      - name: Verificar que todos los jobs pasaron
+        run: |
+          if echo '${{ toJSON(needs) }}' | grep -q '"result": *"failure"' ||
+             echo '${{ toJSON(needs) }}' | grep -q '"result": *"cancelled"' ; then
+            echo "::error::Una o más verificaciones de CI fallaron. Fusión bloqueada."
+            exit 1
+          fi
+          echo "✅ Todas las verificaciones de CI pasaron. El PR puede fusionarse."

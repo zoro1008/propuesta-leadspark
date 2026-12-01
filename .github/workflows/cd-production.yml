@@ -1,0 +1,332 @@
+# ─────────────────────────────────────────────────────────────────────────────
+#  LeadSpark Hub — Despliegue Continuo a PRODUCCIÓN
+#
+#  Disparador: push a `main` + APROBACIÓN MANUAL obligatoria en el GitHub
+#  Environment `production` (revisores: Tech Lead y Gerencia de TI).
+#
+#  Estrategia: despliegue atómico con reversión instantánea.
+#  Cada build produce un deployment inmutable con su propia URL; promover a
+#  producción es reapuntar el alias de dominio, y revertir es la operación
+#  inversa (< 30 s). Se eligió sobre Blue-Green (duplica infraestructura sin
+#  beneficio en arquitectura sin servidor) y sobre Canary (con 3,000 leads/mes
+#  un 5 % del tráfico no es estadísticamente significativo).
+#
+#  El factor decisivo fue el MTTR: el objetivo K9 es recuperarse en < 30 min,
+#  y aquí la recuperación no requiere diagnosticar primero — se revierte, se
+#  restablece el servicio, y el análisis ocurre después sin presión.
+# ─────────────────────────────────────────────────────────────────────────────
+name: CD · Producción
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false # jamás cancelar un despliegue a producción
+
+permissions:
+  contents: write # necesario para crear el tag de release
+  deployments: write
+
+env:
+  NODE_VERSION: '22'
+  PNPM_VERSION: '9'
+  URL_PRODUCCION: https://app.leadspark.pe
+
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  #  PASO 1 — Verificaciones previas al despliegue
+  #  Última oportunidad de detener un despliegue defectuoso antes de pedir
+  #  la aprobación humana.
+  # ───────────────────────────────────────────────────────────────────────────
+  verificacion-previa:
+    name: Verificación previa
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Comprueba que el commit de `main` pasó CI en su PR de origen.
+      # Impide que un push directo a main (que la protección de rama debería
+      # bloquear, pero defensa en profundidad) llegue a producción sin validar.
+      - name: Verificar que CI pasó en este commit
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data } = await github.rest.checks.listForRef({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: context.sha,
+            });
+            const puerta = data.check_runs.find(c => c.name === '✅ Puerta de calidad');
+            if (!puerta || puerta.conclusion !== 'success') {
+              core.setFailed('La puerta de calidad de CI no está en verde para este commit.');
+            }
+
+      - name: Calcular versión semántica
+        id: version
+        run: |
+          VERSION=$(date +'%Y.%m.%d')-$(git rev-parse --short HEAD)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Versión a desplegar: $VERSION"
+
+      # Las migraciones destructivas (DROP COLUMN, DROP TABLE) rompen la
+      # posibilidad de revertir el código sin revertir la base de datos.
+      # El patrón expand/contract exige que la eliminación ocurra en un
+      # release POSTERIOR, nunca en el mismo que introduce el cambio.
+      - name: Verificar compatibilidad hacia atrás de las migraciones
+        run: |
+          NUEVAS=$(git diff --name-only HEAD~1 HEAD -- drizzle/ || true)
+          if [ -n "$NUEVAS" ]; then
+            echo "Migraciones nuevas detectadas:"; echo "$NUEVAS"
+            if grep -liE 'DROP (COLUMN|TABLE)|ALTER COLUMN .* SET NOT NULL' $NUEVAS 2>/dev/null; then
+              echo "::error::Migración destructiva detectada. Usar patrón expand/contract: añadir ahora, eliminar en un release posterior."
+              exit 1
+            fi
+          fi
+          echo "✅ Migraciones compatibles hacia atrás."
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  PASO 2 — Despliegue (requiere aprobación manual)
+  #  El GitHub Environment `production` está configurado con "Required
+  #  reviewers". El workflow se detiene aquí hasta que un revisor autorizado
+  #  apruebe desde la interfaz de GitHub.
+  # ───────────────────────────────────────────────────────────────────────────
+  desplegar:
+    name: Desplegar a Producción
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [verificacion-previa]
+    environment:
+      name: production # ⏸️ Pausa aquí esperando aprobación manual
+      url: https://app.leadspark.pe
+    outputs:
+      url_anterior: ${{ steps.anterior.outputs.url }}
+      url_nueva: ${{ steps.deploy.outputs.url }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Instalar Vercel CLI
+        run: pnpm add -g vercel@latest
+
+      # ── Guardar el despliegue actual para poder revertir ────────────────
+      - name: Registrar el despliegue actualmente en producción
+        id: anterior
+        run: |
+          ANTERIOR=$(vercel ls --prod --token=${{ secrets.VERCEL_TOKEN }} | head -n 2 | tail -n 1 | awk '{print $2}')
+          echo "url=$ANTERIOR" >> "$GITHUB_OUTPUT"
+          echo "Despliegue actual (objetivo de reversión): $ANTERIOR"
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+      # ── Respaldo explícito antes de tocar nada ──────────────────────────
+      # Supabase hace respaldos diarios automáticos, pero un despliegue es
+      # precisamente el momento donde se necesita un punto de restauración
+      # inmediatamente anterior al cambio, no el de las 03:00.
+      - name: Respaldo de base de datos previo al despliegue
+        run: |
+          MARCA=$(date +'%Y%m%d-%H%M%S')
+          pnpm db:backup --label "pre-deploy-$MARCA"
+          echo "✅ Respaldo creado: pre-deploy-$MARCA"
+        env:
+          DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      - name: Aplicar migraciones de base de datos
+        run: pnpm db:migrate
+        env:
+          DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
+
+      - name: 🔒 Verificar que RLS sigue activo en todas las tablas
+        run: pnpm db:verify-rls
+        env:
+          DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
+
+      # ── Despliegue atómico ──────────────────────────────────────────────
+      - name: Descargar configuración de producción
+        run: vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+      - name: Compilar artefacto de producción
+        run: vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+      - name: Desplegar y promover a producción
+        id: deploy
+        run: |
+          URL=$(vercel deploy --prebuilt --prod --token=${{ secrets.VERCEL_TOKEN }})
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "✅ Promovido a producción: $URL"
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+      # ── Verificación inmediata ──────────────────────────────────────────
+      - name: Smoke tests en producción
+        run: pnpm test:smoke
+        env:
+          BASE_URL: ${{ env.URL_PRODUCCION }}
+
+      - name: Verificar cabeceras de seguridad HTTP
+        run: |
+          CABECERAS=$(curl -sI "${{ env.URL_PRODUCCION }}")
+          for H in "strict-transport-security" "content-security-policy" \
+                   "x-content-type-options" "x-frame-options" "referrer-policy"; do
+            echo "$CABECERAS" | grep -iq "$H" || { echo "::error::Falta cabecera: $H"; exit 1; }
+          done
+          echo "✅ Cabeceras de seguridad verificadas."
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  PASO 3 — Ventana de observación y reversión automática
+  #  Durante 15 minutos se vigilan la tasa de error y la latencia p95.
+  #  Si se degradan, el workflow revierte solo. Esto es lo que convierte el
+  #  objetivo de MTTR < 30 min en algo que no depende de que haya alguien
+  #  mirando una pantalla.
+  # ───────────────────────────────────────────────────────────────────────────
+  observacion:
+    name: Observación post-despliegue (15 min)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [desplegar]
+    outputs:
+      saludable: ${{ steps.verificar.outputs.saludable }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Vigilar métricas durante 15 minutos
+        id: verificar
+        run: |
+          UMBRAL_ERROR=2.0   # % de peticiones con error
+          UMBRAL_P95=2000    # milisegundos
+          SALUDABLE=true
+
+          for i in $(seq 1 15); do
+            sleep 60
+            METRICAS=$(curl -s -H "Authorization: Bearer ${{ secrets.SENTRY_API_TOKEN }}" \
+              "https://sentry.io/api/0/projects/leadspark/hub/stats_v2/?field=error_rate&field=p95&statsPeriod=5m")
+            TASA=$(echo "$METRICAS" | jq -r '.error_rate // 0')
+            P95=$(echo "$METRICAS" | jq -r '.p95 // 0')
+            echo "[$i/15] tasa de error: ${TASA}% · p95: ${P95}ms"
+
+            if (( $(echo "$TASA > $UMBRAL_ERROR" | bc -l) )); then
+              echo "::error::Tasa de error ${TASA}% supera el umbral de ${UMBRAL_ERROR}%."
+              SALUDABLE=false; break
+            fi
+            if (( $(echo "$P95 > $UMBRAL_P95" | bc -l) )); then
+              echo "::error::Latencia p95 ${P95}ms supera el umbral de ${UMBRAL_P95}ms."
+              SALUDABLE=false; break
+            fi
+          done
+
+          echo "saludable=$SALUDABLE" >> "$GITHUB_OUTPUT"
+          [ "$SALUDABLE" = "true" ] && echo "✅ Despliegue estable." || exit 1
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  PASO 4a — Reversión automática (solo si la observación falló)
+  # ───────────────────────────────────────────────────────────────────────────
+  revertir:
+    name: ⏪ Reversión automática
+    runs-on: ubuntu-latest
+    if: failure() && needs.desplegar.result == 'success'
+    needs: [desplegar, observacion]
+    steps:
+      - name: Instalar Vercel CLI
+        run: npm i -g vercel@latest
+
+      # La reversión es reapuntar el alias de dominio al deployment anterior.
+      # Tarda segundos y no requiere recompilar nada: esa es exactamente la
+      # propiedad por la que se eligió el despliegue atómico.
+      - name: Revertir al despliegue anterior
+        run: |
+          vercel alias set "${{ needs.desplegar.outputs.url_anterior }}" \
+            app.leadspark.pe --token=${{ secrets.VERCEL_TOKEN }}
+          echo "⏪ Revertido a ${{ needs.desplegar.outputs.url_anterior }}"
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+      - name: Verificar que el servicio está restablecido
+        run: |
+          sleep 10
+          CODIGO=$(curl -s -o /dev/null -w "%{http_code}" "${{ env.URL_PRODUCCION }}/api/health")
+          [ "$CODIGO" = "200" ] || { echo "::error::El servicio NO se restableció tras la reversión."; exit 1; }
+          echo "✅ Servicio restablecido."
+
+      - name: Alerta crítica a Slack
+        uses: slackapi/slack-github-action@v2
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_ALERTAS }}
+          webhook-type: incoming-webhook
+          payload: |
+            text: |
+              🚨 *REVERSIÓN AUTOMÁTICA EN PRODUCCIÓN*
+              El despliegue `${{ needs.verificacion-previa.outputs.version }}` degradó las métricas y fue revertido automáticamente.
+              Servicio restablecido en la versión anterior.
+              Commit: `${{ github.sha }}` · Autor: ${{ github.actor }}
+              <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|Ver ejecución>
+              @aqui — requiere diagnóstico.
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  PASO 4b — Publicación del release (solo si todo salió bien)
+  # ───────────────────────────────────────────────────────────────────────────
+  publicar-release:
+    name: 🏷️ Publicar release
+    runs-on: ubuntu-latest
+    needs: [verificacion-previa, desplegar, observacion]
+    if: success()
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # El changelog se genera desde los mensajes de commit, que siguen la
+      # convención Conventional Commits. Por eso la convención es obligatoria.
+      - name: Crear tag y release con changelog
+        run: |
+          VERSION="v${{ needs.verificacion-previa.outputs.version }}"
+          git tag -a "$VERSION" -m "Release $VERSION"
+          git push origin "$VERSION"
+          gh release create "$VERSION" \
+            --title "Release $VERSION" \
+            --generate-notes \
+            --latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notificar despliegue exitoso
+        uses: slackapi/slack-github-action@v2
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_DEPLOYS }}
+          webhook-type: incoming-webhook
+          payload: |
+            text: |
+              🚀 *Producción desplegada* — `v${{ needs.verificacion-previa.outputs.version }}`
+              Métricas estables tras 15 minutos de observación.
+              Commit: `${{ github.sha }}` · Autor: ${{ github.actor }}
+              URL: ${{ env.URL_PRODUCCION }}

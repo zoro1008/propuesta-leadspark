@@ -1,0 +1,293 @@
+# ─────────────────────────────────────────────────────────────────────────────
+#  LeadSpark Hub — Seguridad programada
+#
+#  La seguridad en CI valida el código QUE SE ESTÁ ESCRIBIENDO. Este workflow
+#  cubre el otro frente: vulnerabilidades que aparecen en código que ya estaba
+#  escrito y no ha cambiado — un CVE publicado ayer sobre una dependencia que
+#  lleva seis meses en el proyecto no lo detecta ningún PR.
+#
+#  Cadencia:
+#    · Diaria (03:00 UTC)  — CodeQL sobre `main` + auditoría de dependencias
+#    · Semanal (domingo)   — OWASP ZAP full scan contra staging + licencias
+# ─────────────────────────────────────────────────────────────────────────────
+name: Seguridad programada
+
+on:
+  schedule:
+    - cron: '0 3 * * *' # diario, 03:00 UTC (22:00 hora de Lima)
+    - cron: '0 4 * * 0' # semanal, domingo 04:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22'
+  PNPM_VERSION: '9'
+  URL_STAGING: https://staging.leadspark.pe
+
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  #  DIARIO — Análisis estático sobre la rama principal
+  # ───────────────────────────────────────────────────────────────────────────
+  codeql-diario:
+    name: CodeQL sobre main
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+          queries: security-extended,security-and-quality
+
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: '/scheduled/main'
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  DIARIO — Vulnerabilidades conocidas en dependencias
+  #  Este es el job que atrapa el CVE publicado anoche.
+  # ───────────────────────────────────────────────────────────────────────────
+  auditoria-diaria:
+    name: Auditoría de dependencias
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Auditar y evaluar severidad
+        id: auditoria
+        continue-on-error: true
+        run: |
+          pnpm audit --json > auditoria.json || true
+          CRITICAS=$(jq '[.advisories[]? | select(.severity=="critical")] | length' auditoria.json 2>/dev/null || echo 0)
+          ALTAS=$(jq '[.advisories[]? | select(.severity=="high")] | length' auditoria.json 2>/dev/null || echo 0)
+          echo "criticas=$CRITICAS" >> "$GITHUB_OUTPUT"
+          echo "altas=$ALTAS" >> "$GITHUB_OUTPUT"
+          echo "Vulnerabilidades — críticas: $CRITICAS · altas: $ALTAS"
+
+      # Una vulnerabilidad crítica en producción no espera al lunes: se abre
+      # un issue etiquetado y se notifica al canal de alertas de inmediato.
+      - name: Abrir issue si hay vulnerabilidades críticas o altas
+        if: steps.auditoria.outputs.criticas != '0' || steps.auditoria.outputs.altas != '0'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const c = '${{ steps.auditoria.outputs.criticas }}';
+            const a = '${{ steps.auditoria.outputs.altas }}';
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `🔴 Vulnerabilidades en dependencias: ${c} críticas, ${a} altas`,
+              labels: ['seguridad', 'prioridad-alta'],
+              body: [
+                `La auditoría programada detectó vulnerabilidades en \`main\`.`,
+                ``,
+                `| Severidad | Cantidad |`,
+                `|---|---:|`,
+                `| Crítica | ${c} |`,
+                `| Alta | ${a} |`,
+                ``,
+                `**SLA de remediación:** crítica ≤ 24 h · alta ≤ 72 h.`,
+                ``,
+                `[Ver ejecución completa](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
+              ].join('\n'),
+            });
+
+      - name: Alertar a Slack si hay vulnerabilidades críticas
+        if: steps.auditoria.outputs.criticas != '0'
+        uses: slackapi/slack-github-action@v2
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_ALERTAS }}
+          webhook-type: incoming-webhook
+          payload: |
+            text: |
+              🔴 *Vulnerabilidad CRÍTICA en dependencias de LeadSpark Hub*
+              ${{ steps.auditoria.outputs.criticas }} crítica(s) · ${{ steps.auditoria.outputs.altas }} alta(s)
+              SLA de remediación: 24 horas.
+              <${{ github.server_url }}/${{ github.repository }}/security/dependabot|Ver Dependabot>
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: auditoria-${{ github.run_number }}
+          path: auditoria.json
+          retention-days: 90 # retención larga: sirve como evidencia de cumplimiento
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  SEMANAL — Análisis dinámico profundo contra staging
+  #  A diferencia del baseline scan de cada despliegue, el full scan ejecuta
+  #  pruebas activas (inyección, XSS, recorrido de directorios). Tarda ~45 min,
+  #  por eso es semanal y no por despliegue.
+  # ───────────────────────────────────────────────────────────────────────────
+  zap-full-scan:
+    name: OWASP ZAP · full scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    if: github.event.schedule == '0 4 * * 0' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ZAP Full Scan contra staging
+        uses: zaproxy/action-full-scan@v0.12.0
+        with:
+          target: ${{ env.URL_STAGING }}
+          rules_file_name: .zap/reglas.tsv
+          cmd_options: '-a -j -T 60'
+          allow_issue_writing: true
+          fail_action: true # a diferencia del baseline, este sí bloquea
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zap-full-scan-${{ github.run_number }}
+          path: report_html.html
+          retention-days: 90
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  SEMANAL — Cumplimiento de licencias
+  # ───────────────────────────────────────────────────────────────────────────
+  licencias:
+    name: Revisión de licencias
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event.schedule == '0 4 * * 0' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Verificar licencias de producción
+        run: |
+          pnpm licenses list --prod --json > licencias.json
+          if grep -Eq '"(GPL-3.0|AGPL-3.0|SSPL-1.0|BUSL-1.1)"' licencias.json ; then
+            echo "::error::Licencia incompatible con uso propietario detectada."
+            exit 1
+          fi
+          echo "✅ Todas las licencias son compatibles."
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: licencias-${{ github.run_number }}
+          path: licencias.json
+          retention-days: 90
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  SEMANAL — Verificación del respaldo
+  #  Un respaldo que nunca se ha restaurado no es un respaldo: es una
+  #  suposición. Este job comprueba que existe un respaldo reciente y que
+  #  es restaurable sobre una instancia desechable.
+  # ───────────────────────────────────────────────────────────────────────────
+  verificar-respaldo:
+    name: Verificación de respaldo (RPO/RTO)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    if: github.event.schedule == '0 4 * * 0' || github.event_name == 'workflow_dispatch'
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: restore
+          POSTGRES_PASSWORD: restore
+          POSTGRES_DB: verificacion
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 10s
+          --health-timeout 5s --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Comprobar que existe un respaldo de las últimas 24 h (RPO ≤ 24 h)
+        run: |
+          ULTIMO=$(curl -s -H "Authorization: Bearer ${{ secrets.SUPABASE_ACCESS_TOKEN }}" \
+            "https://api.supabase.com/v1/projects/${{ secrets.SUPABASE_PROJECT_REF }}/database/backups" \
+            | jq -r '.backups[0].inserted_at')
+          echo "Último respaldo: $ULTIMO"
+          EDAD=$(( ($(date +%s) - $(date -d "$ULTIMO" +%s)) / 3600 ))
+          if [ "$EDAD" -gt 24 ]; then
+            echo "::error::El último respaldo tiene $EDAD horas — incumple el RPO de 24 h."
+            exit 1
+          fi
+          echo "✅ RPO cumplido (respaldo de hace ${EDAD} h)."
+
+      - name: Restaurar el respaldo sobre una instancia desechable (RTO ≤ 4 h)
+        run: |
+          INICIO=$(date +%s)
+          pnpm db:restore-verify
+          MINUTOS=$(( ($(date +%s) - INICIO) / 60 ))
+          echo "Restauración completada en ${MINUTOS} minutos."
+          if [ "$MINUTOS" -gt 240 ]; then
+            echo "::error::La restauración tardó ${MINUTOS} min — incumple el RTO de 4 h."
+            exit 1
+          fi
+          echo "✅ RTO cumplido."
+        env:
+          DATABASE_URL: postgresql://restore:restore@localhost:5432/verificacion
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  Reporte consolidado para el registro de cumplimiento
+  # ───────────────────────────────────────────────────────────────────────────
+  reporte:
+    name: Reporte consolidado de seguridad
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [codeql-diario, auditoria-diaria, zap-full-scan, licencias, verificar-respaldo]
+    steps:
+      - name: Publicar resumen en Slack
+        uses: slackapi/slack-github-action@v2
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_SEGURIDAD }}
+          webhook-type: incoming-webhook
+          payload: |
+            text: |
+              🛡️ *Reporte de seguridad programado* — ${{ github.event.schedule == '0 4 * * 0' && 'semanal' || 'diario' }}
+
+              • CodeQL (SAST): ${{ needs.codeql-diario.result }}
+              • Auditoría de dependencias: ${{ needs.auditoria-diaria.result }}
+              • ZAP full scan (DAST): ${{ needs.zap-full-scan.result }}
+              • Licencias: ${{ needs.licencias.result }}
+              • Verificación de respaldo: ${{ needs.verificar-respaldo.result }}
+
+              <${{ github.server_url }}/${{ github.repository }}/security|Panel de seguridad>
