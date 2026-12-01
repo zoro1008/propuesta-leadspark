@@ -13,9 +13,17 @@
 name: Seguridad programada
 
 on:
-  schedule:
-    - cron: '0 3 * * *' # diario, 03:00 UTC (22:00 hora de Lima)
-    - cron: '0 4 * * 0' # semanal, domingo 04:00 UTC
+  # ───────────────────────────────────────────────────────────────────────────
+  #  Cadencia real en el repositorio de la aplicación:
+  #
+  #    schedule:
+  #      - cron: '0 3 * * *'   # diario, 03:00 UTC (22:00 hora de Lima)
+  #      - cron: '0 4 * * 0'   # semanal, domingo 04:00 UTC
+  #
+  #  Desactivada aquí. De haberse mantenido, este workflow habría fallado
+  #  todos los días a las 03:00 UTC: CodeQL no tiene código que analizar y
+  #  `pnpm audit` no tiene dependencias que auditar.
+  # ───────────────────────────────────────────────────────────────────────────
   workflow_dispatch:
 
 permissions:

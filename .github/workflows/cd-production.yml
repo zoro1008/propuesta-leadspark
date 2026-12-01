@@ -18,8 +18,17 @@
 name: CD · Producción
 
 on:
-  push:
-    branches: [main]
+  # ───────────────────────────────────────────────────────────────────────────
+  #  Disparador real en el repositorio de la aplicación:
+  #
+  #    push:
+  #      branches: [main]
+  #
+  #  Desactivado aquí: este repositorio contiene la propuesta, no la
+  #  aplicación. Con el disparador activo, cada push a `main` lanzaba un
+  #  despliegue a una producción que no existe y el workflow terminaba en
+  #  rojo. Se mantiene solo la ejecución manual.
+  # ───────────────────────────────────────────────────────────────────────────
   workflow_dispatch:
 
 concurrency:

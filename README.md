@@ -16,6 +16,14 @@ Entregable completo: plataforma inteligente de captación, calificación y gesti
 | [docs/stakeholders/mensajes-valor.md](docs/stakeholders/mensajes-valor.md) | Mensajes Qué → Por qué → Impacto por stakeholder |
 | [.github/workflows/](.github/workflows/) | 4 workflows de GitHub Actions comentados |
 
+> **Sobre los workflows.** Describen el pipeline de **LeadSpark Hub**, la aplicación
+> propuesta. Este repositorio contiene la propuesta, no ese código, así que sus
+> disparadores automáticos (`push`, `pull_request`, `schedule`) están desactivados y solo
+> admiten ejecución manual: de lo contrario GitHub Actions intentaría instalar
+> dependencias y desplegar un proyecto que no está aquí, y fallaría en cada push. El
+> disparador real de cada workflow queda documentado como comentario dentro del propio
+> archivo, junto al resto de los pasos.
+
 ## Resumen en una línea
 
 Centralizar la captación de leads en una plataforma propia con calificación automática por IA, trazabilidad completa y respuesta en menos de 5 minutos, recuperando **USD 148,000 anuales** con una inversión de **USD 24,148** en el año 1 (payback 2.0 meses).

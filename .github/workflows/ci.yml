@@ -13,10 +13,23 @@
 name: CI
 
 on:
-  pull_request:
-    branches: [develop, main]
-  push:
-    branches: [develop, main]
+  # ───────────────────────────────────────────────────────────────────────────
+  #  Disparador real en el repositorio de la aplicación:
+  #
+  #    pull_request:
+  #      branches: [develop, main]
+  #    push:
+  #      branches: [develop, main]
+  #
+  #  Aquí queda solo la ejecución manual. Este repositorio contiene la
+  #  PROPUESTA, no el código de LeadSpark Hub: no hay package.json ni
+  #  pnpm-lock.yaml, así que `pnpm install --frozen-lockfile` aborta en el
+  #  primer paso y el workflow falla sin aportar información.
+  #
+  #  El archivo se conserva íntegro porque es parte del entregable: documenta
+  #  cómo queda configurada la integración continua de la plataforma.
+  # ───────────────────────────────────────────────────────────────────────────
+  workflow_dispatch:
 
 # Cancela ejecuciones anteriores del mismo PR cuando se empuja un nuevo commit.
 # Evita gastar minutos de Actions validando código que ya quedó obsoleto.

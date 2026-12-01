@@ -16,8 +16,16 @@
 name: CD · Staging
 
 on:
-  push:
-    branches: [develop]
+  # ───────────────────────────────────────────────────────────────────────────
+  #  Disparador real en el repositorio de la aplicación:
+  #
+  #    push:
+  #      branches: [develop]
+  #
+  #  Desactivado aquí porque este repositorio no contiene la aplicación.
+  #  Nunca llegó a fallar —no existe la rama `develop`—, pero se deja
+  #  explícito para que los cuatro workflows sigan el mismo criterio.
+  # ───────────────────────────────────────────────────────────────────────────
   workflow_dispatch: # permite redesplegar manualmente sin un commit nuevo
 
 concurrency:
